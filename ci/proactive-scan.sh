@@ -55,7 +55,7 @@ fi
 
 mkdir -p -- "$report_dir"
 cd -- "$tool_dir"
-./setup.sh --venv-dir "$work_dir/venv"
+bash ./setup.sh --venv-dir "$work_dir/venv"
 # shellcheck disable=SC1091
 source "$work_dir/venv/bin/activate"
 baseline_args=()

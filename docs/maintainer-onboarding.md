@@ -32,7 +32,7 @@ Set up once. On Linux, setup installs the pinned scanners. On macOS, first insta
 
 
 ```bash
-./setup.sh
+bash setup.sh
 source .venv/bin/activate
 ```
 

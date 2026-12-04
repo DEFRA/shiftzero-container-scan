@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Give a compromised release time to be found before it is proposed.
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns: ['*']
@@ -11,6 +14,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Match exclude-newer in pyproject.toml. Without this, Dependabot proposes
+    # releases that uv refuses to lock, and the update fails.
+    cooldown:
+      default-days: 7
     groups:
       python-dependencies:
         patterns: ['*']

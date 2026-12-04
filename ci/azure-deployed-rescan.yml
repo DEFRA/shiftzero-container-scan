@@ -1,0 +1,50 @@
+# Azure DevOps Services pipeline example. Set the owning team and the paths to
+# the deployment records in the checked-out repository before registering it.
+trigger: none
+pr: none
+
+schedules:
+  - cron: '40 5 * * 1-5'
+    displayName: Rescan deployed images on weekdays
+    branches:
+      include:
+        - main
+    always: true
+
+pool:
+  vmImage: ubuntu-24.04
+
+parameters:
+  - name: image_list
+    type: string
+    default: releases/deployed-images.txt
+  - name: baseline
+    type: string
+    default: releases/deployed-baseline.json
+  - name: owner
+    type: string
+    default: Delivery team
+  - name: registry_service_connection
+    type: string
+    default: ''
+  - name: allowed_registries
+    type: string
+    default: ''
+
+steps:
+  - checkout: self
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.11'
+      addToPath: true
+  - ${{ if ne(parameters.registry_service_connection, '') }}:
+      - task: Docker@2
+        inputs:
+          command: login
+          containerRegistry: ${{ parameters.registry_service_connection }}
+  - template: azure-container-scan.yml
+    parameters:
+      image_list: ${{ parameters.image_list }}
+      baseline: ${{ parameters.baseline }}
+      allowed_registries: ${{ parameters.allowed_registries }}
+      owner: ${{ parameters.owner }}

@@ -1,0 +1,43 @@
+[project]
+name = "shiftzero-container-scan"
+version = "1.0.0"
+description = "Scan container images with Syft, Grype and Trivy and produce developer fix lists."
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+    "certifi==2026.11.20",
+    "charset-normalizer==3.5.3",
+    "colorama==0.4.6 ; sys_platform == 'win32'",
+    "et-xmlfile==2.0.0",
+    "idna==3.20",
+    "nvdlib==0.9.0",
+    "openpyxl==3.1.5",
+    "python-debian==1.1.1",
+    "requests==2.34.2",
+    "tqdm==4.70.1",
+    "urllib3==2.8.0",
+]
+
+[dependency-groups]
+dev = [
+    "coverage==7.14.1",
+    "ruff==0.17.6",
+]
+
+[tool.uv]
+exclude-newer = "1 week"
+package = false
+
+[tool.ruff]
+target-version = "py311"
+cache-dir = "output/workspace-cache/ruff"
+extend-exclude = ["output"]
+
+[tool.ruff.format]
+quote-style = "preserve"
+
+[tool.ruff.lint]
+select = ["C901", "E4", "E7", "E9", "F", "I", "N", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

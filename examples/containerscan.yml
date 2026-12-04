@@ -1,0 +1,92 @@
+# ContainerScan starter workflow.
+#
+# Copy this file to .github/workflows/containerscan.yml in your repository,
+# then make the 3 changes marked CHANGE. See docs/pipeline-setup.md for detail.
+
+name: Container scan
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      # CHANGE 1: build your image the way you do today.
+      - name: Build the image
+        run: docker build --tag "my-service:${{ github.sha }}" .
+
+      - name: Save the image for scanning
+        run: docker save --output image.tar "my-service:${{ github.sha }}"
+
+      # The scan runs in a separate job, so nothing in this build job can
+      # change its result. Only the image archive is passed across.
+      - name: Pass the image to the scan job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: container-image-${{ github.sha }}
+          path: image.tar
+          retention-days: 1
+
+  scan:
+    name: Scan the image
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-image-${{ github.sha }}
+
+      - name: Scan with ContainerScan
+        id: containerscan
+        # CHANGE 2: replace FULL_COMMIT_SHA with the commit of the release you
+        # adopt. Keep the version comment so Dependabot can offer updates.
+        uses: DEFRA/shiftzero-container-scan@FULL_COMMIT_SHA # v1.0.0
+        with:
+          archive: image.tar
+          # CHANGE 3: remove this line once you have compared the results with
+          # your current scanner. The build will then fail on a fixable
+          # Medium or higher finding.
+          enforce: 'false'
+
+      - name: Keep the scan reports
+        if: ${{ !cancelled() && steps.containerscan.outputs.report-dir != '' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: containerscan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.containerscan.outputs.report-dir }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+# Approved exceptions, only if you need them
+#
+# Keep ignore files in .containerscan/ and read them from the protected base
+# branch, so a pull request cannot approve its own exception. Add this step
+# before "Scan with ContainerScan":
+#
+#      - name: Read approved exceptions from the protected branch
+#        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+#        with:
+#          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+#          sparse-checkout: .containerscan
+#          path: policy
+#          persist-credentials: false
+#
+# Then add these inputs to the scan step. Run the scan once in report only
+# mode: the job summary shows each SHA-256 to copy here.
+#
+#          grype-ignore-file: policy/.containerscan/grype-ignore.json
+#          grype-ignore-file-sha256: SHA_256_FROM_THE_JOB_SUMMARY
+#          trivy-ignore-file: policy/.containerscan/trivyignore.yaml
+#          trivy-ignore-file-sha256: SHA_256_FROM_THE_JOB_SUMMARY

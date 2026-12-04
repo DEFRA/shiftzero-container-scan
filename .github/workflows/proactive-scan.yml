@@ -1,0 +1,217 @@
+name: ContainerScan proactive scan
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+      image_list:
+        type: string
+      baseline:
+        type: string
+      owner:
+        type: string
+      verify_advisories:
+        type: string
+      registry:
+        type: string
+      allowed_registries:
+        type: string
+      scanner_repository:
+        type: string
+      scanner_ref:
+        type: string
+    secrets:
+      REGISTRY_USERNAME:
+        required: false
+      REGISTRY_PASSWORD:
+        required: false
+      CONTAINERSCAN_ALERT_WEBHOOK:
+        required: false
+      SCANNER_READ_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Full image reference pinned to a digest
+        type: string
+      image_list:
+        description: Repository path to a digest-pinned image list
+        type: string
+      baseline:
+        description: Repository path to a previous complete scan snapshot
+        type: string
+      owner:
+        description: Team responsible for the images
+        type: string
+      verify_advisories:
+        description: Space-separated advisory IDs to check against the baseline
+        type: string
+      allowed_registries:
+        description: Comma-separated registry hostnames approved for scanning
+        required: true
+        type: string
+  schedule:
+    - cron: '40 5 * * 1-5'
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan and summarise the built or deployed images
+    if: github.event_name != 'schedule' || vars.CONTAINERSCAN_DEPLOYED_IMAGES != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      summary: ${{ steps.summary.outputs.markdown }}
+    env:
+      APPROVED_SCANNER_REPOSITORY: DEFRA/shiftzero-container-scan
+      ARTIFACT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      IMAGE: ${{ inputs.image }}
+      IMAGE_LIST: ${{ inputs.image_list || (github.event_name == 'schedule' && vars.CONTAINERSCAN_DEPLOYED_IMAGES) || '' }}
+      BASELINE: ${{ inputs.baseline || (github.event_name == 'schedule' && vars.CONTAINERSCAN_DEPLOYED_BASELINE) || '' }}
+      SCAN_OWNER: ${{ inputs.owner || vars.CONTAINERSCAN_OWNER }}
+      VERIFY_ADVISORIES: ${{ inputs.verify_advisories }}
+      ALLOWED_REGISTRIES: ${{ inputs.allowed_registries || vars.CONTAINERSCAN_ALLOWED_REGISTRIES }}
+      CONTAINERSCAN_PYTHON: python
+      SCANNER_REPOSITORY: ${{ inputs.scanner_repository }}
+      SCANNER_REF: ${{ inputs.scanner_ref }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: '3.11.18'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.1'
+      - name: Validate the shared scanner revision
+        env:
+          CALLER_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ "$EVENT_NAME" == pull_request && -z "$SCANNER_REPOSITORY" ]]; then
+            printf 'Pull request scans must use the approved scanner repository pinned to a commit SHA.\n' >&2
+            exit 1
+          elif [[ -z "$SCANNER_REPOSITORY" ]]; then
+            if [[ "${CALLER_REPOSITORY,,}" != "${APPROVED_SCANNER_REPOSITORY,,}" ]]; then
+              printf 'External callers must use the approved shared ContainerScan repository.\n' >&2
+              exit 1
+            fi
+          elif [[ "${SCANNER_REPOSITORY,,}" != "${APPROVED_SCANNER_REPOSITORY,,}" ]]; then
+            printf 'The shared scanner repository is not approved.\n' >&2
+            exit 1
+          elif [[ ! "$SCANNER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'Pin the shared ContainerScan checkout to a 40-character commit SHA.\n' >&2
+            exit 1
+          elif [[ "${SCANNER_REPOSITORY,,}" != "${WORKFLOW_REPOSITORY,,}" || "$SCANNER_REF" != "$WORKFLOW_SHA" ]]; then
+            printf 'The scanner checkout must match the repository and commit of this reusable workflow.\n' >&2
+            exit 1
+          fi
+      - name: Check out the shared scanner
+        if: inputs.scanner_repository != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.SCANNER_READ_TOKEN || github.token }}
+          path: .containerscan-tool
+          persist-credentials: false
+      - name: Sign in to a private registry
+        if: (inputs.registry != '' || vars.CONTAINERSCAN_REGISTRY != '') && (github.event_name != 'pull_request' || inputs.scanner_repository != '')
+        env:
+          ALLOWED_REGISTRIES: ${{ inputs.allowed_registries || vars.CONTAINERSCAN_ALLOWED_REGISTRIES }}
+          REGISTRY: ${{ inputs.registry || vars.CONTAINERSCAN_REGISTRY }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          if [[ -z "$REGISTRY_USERNAME" || -z "$REGISTRY_PASSWORD" ]]; then
+            printf 'Set REGISTRY_USERNAME and REGISTRY_PASSWORD for private registry scans.\n' >&2
+            exit 1
+          fi
+          scanner_dir=.
+          if [[ -n "$SCANNER_REPOSITORY" ]]; then scanner_dir=.containerscan-tool; fi
+          REGISTRY="$(python3 "$scanner_dir/ci/workflow_guard.py" "$REGISTRY" "$ALLOWED_REGISTRIES")"
+          printf '%s' "$REGISTRY_PASSWORD" |
+            docker login --username "$REGISTRY_USERNAME" --password-stdin -- "$REGISTRY"
+      - name: Run report-only scan
+        run: |
+          scanner_dir=.
+          if [[ -n "$SCANNER_REPOSITORY" ]]; then scanner_dir=.containerscan-tool; fi
+          REPORT_DIR="$RUNNER_TEMP/containerscan-proactive" bash "$scanner_dir/ci/proactive-scan.sh"
+      - name: Sign out of the private registry
+        if: ${{ always() && (inputs.registry != '' || vars.CONTAINERSCAN_REGISTRY != '') }}
+        env:
+          REGISTRY: ${{ inputs.registry || vars.CONTAINERSCAN_REGISTRY }}
+        run: docker logout -- "$REGISTRY" || true
+      - name: Publish scan evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        with:
+          name: containerscan-proactive-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/containerscan-proactive/scan_results.xlsx
+            ${{ runner.temp }}/containerscan-proactive/release-policy.json
+            ${{ runner.temp }}/containerscan-proactive/release-baseline.json
+            ${{ runner.temp }}/containerscan-proactive/scan-summary.md
+            ${{ runner.temp }}/containerscan-proactive/failed_scans.txt
+      - name: Show findings in the run summary
+        id: summary
+        if: ${{ !cancelled() }}
+        run: |
+          summary="$RUNNER_TEMP/containerscan-proactive/scan-summary.md"
+          if [[ ! -s "$summary" ]]; then
+            summary="$(mktemp)"
+            printf '### ShiftZero ContainerScan\n\nScan evidence unavailable. [Open the run](%s) for details.\n' "$ARTIFACT_URL" > "$summary"
+          fi
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          delimiter="$(cat /proc/sys/kernel/random/uuid)"
+          {
+            printf 'markdown<<%s\n' "$delimiter"
+            cat "$summary"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+      - name: Notify the owning team about new detections
+        if: github.event_name == 'schedule' && vars.CONTAINERSCAN_SEND_ALERTS == 'true'
+        env:
+          SCAN_ALERT_WEBHOOK: ${{ secrets.CONTAINERSCAN_ALERT_WEBHOOK }}
+        run: |
+          scanner_dir=.
+          if [[ -n "$SCANNER_REPOSITORY" ]]; then scanner_dir=.containerscan-tool; fi
+          REPORT_DIR="$RUNNER_TEMP/containerscan-proactive" bash "$scanner_dir/ci/notify-scheduled-scan.sh"
+
+  comment:
+    name: Show the scan on the pull request
+    needs: scan
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.scan.outputs.summary != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      SCAN_SUMMARY: ${{ needs.scan.outputs.summary }}
+    steps:
+      - name: Create or update the ContainerScan comment
+        run: |
+          current_head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"
+          if [[ "$current_head" != "$PR_HEAD" ]]; then exit 0; fi
+          marker='<!-- shiftzero-containerscan-pr -->'
+          endpoint="repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"
+          comment_id="$(gh api --paginate "$endpoint" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- shiftzero-containerscan-pr -->"))) | .id' | tail -n 1)"
+          if [[ -n "$comment_id" ]]; then
+            endpoint="repos/$GITHUB_REPOSITORY/issues/comments/$comment_id"
+            method=PATCH
+          else
+            method=POST
+          fi
+          printf '%s\n\n%s\n' "$marker" "$SCAN_SUMMARY" |
+            gh api --method "$method" "$endpoint" --field body=@- --silent

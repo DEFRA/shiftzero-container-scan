@@ -147,7 +147,7 @@ jobs:
           if [[ -n "$SCANNER_REPOSITORY" ]]; then scanner_dir="$GITHUB_WORKSPACE/.containerscan-tool"; fi
           printf 'SCANNER_DIR=%s\n' "$scanner_dir" >> "$GITHUB_ENV"
       - name: Install pinned dependencies and scanners
-        run: '"$SCANNER_DIR/setup.sh" --venv-dir "$RUNNER_TEMP/containerscan-venv"'
+        run: 'bash "$SCANNER_DIR/setup.sh" --venv-dir "$RUNNER_TEMP/containerscan-venv"'
         env:
           CONTAINERSCAN_PYTHON: python
       - name: Sign in to a private registry

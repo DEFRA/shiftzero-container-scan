@@ -96,7 +96,7 @@ Transfer the archive with the organisation's approved artifact actions, then run
 
 - name: Upload both scanner reports
   if: ${{ !cancelled() && steps.containerscan.outputs.report-dir != '' }}
-  uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+  uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
   with:
     name: containerscan-node-${{ matrix.image.nodeVersion }}
     path: ${{ steps.containerscan.outputs.report-dir }}

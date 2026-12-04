@@ -78,7 +78,7 @@ jobs:
       - name: Save image for scanning
         run: docker save --output image.tar "my-service:${{ github.sha }}"
       - name: Transfer the archive to the scan job
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: container-image-${{ github.sha }}
           path: image.tar
@@ -141,7 +141,7 @@ Add the artifact action approved by the organisation after the scan if the repor
 ```yaml
 - name: Upload container scan reports
   if: ${{ !cancelled() && steps.containerscan.outputs.report-dir != '' }}
-  uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+  uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
   with:
     name: container-scan-reports
     path: ${{ steps.containerscan.outputs.report-dir }}

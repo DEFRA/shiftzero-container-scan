@@ -1,0 +1,218 @@
+name: ShiftZero ContainerScan
+description: Scan an untrusted Docker archive with Grype and Trivy in a dedicated clean job.
+inputs:
+  archive:
+    description: Path to a Docker image archive from docker save. Multi-platform archives are scanned for the runner's architecture.
+    required: true
+  trivy-ignore-file:
+    description: Optional path to a Trivy ignore file.
+    required: false
+    default: ''
+  trivy-ignore-file-sha256:
+    description: Required trusted SHA-256 when enforcement uses a Trivy ignore file.
+    required: false
+    default: ''
+  grype-ignore-file:
+    description: Optional path to strict JSON containing only approved Grype ignore rules.
+    required: false
+    default: ''
+  grype-ignore-file-sha256:
+    description: Required trusted SHA-256 when enforcement uses a Grype ignore file.
+    required: false
+    default: ''
+  trivy-skip-dirs:
+    description: Optional comma-separated directories to skip in Trivy.
+    required: false
+    default: ''
+  trivy-skip-dirs-sha256:
+    description: Required trusted SHA-256 of the exact skip-dirs string during enforcement.
+    required: false
+    default: ''
+  enforce:
+    description: Fail the step on a blocked or incomplete scan.
+    required: false
+    default: 'true'
+  max-archive-bytes:
+    description: Maximum accepted Docker archive size in bytes.
+    required: false
+    default: '21474836480'
+outputs:
+  decision:
+    description: Scan decision (pass, block, or incomplete).
+    value: ${{ steps.report.outputs.decision }}
+  report-dir:
+    description: Combined summary and native scanner reports.
+    value: ${{ steps.prepare.outputs.report-dir }}
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      name: Prepare archive scan
+      shell: bash
+      env:
+        ARCHIVE: ${{ inputs.archive }}
+        ENFORCE: ${{ inputs.enforce }}
+        GRYPE_IGNORE_FILE: ${{ inputs.grype-ignore-file }}
+        GRYPE_IGNORE_FILE_SHA256: ${{ inputs.grype-ignore-file-sha256 }}
+        MAX_ARCHIVE_BYTES: ${{ inputs.max-archive-bytes }}
+        TRIVY_IGNORE_FILE: ${{ inputs.trivy-ignore-file }}
+        TRIVY_IGNORE_FILE_SHA256: ${{ inputs.trivy-ignore-file-sha256 }}
+        TRIVY_SKIP_DIRS: ${{ inputs.trivy-skip-dirs }}
+        TRIVY_SKIP_DIRS_SHA256: ${{ inputs.trivy-skip-dirs-sha256 }}
+      run: |
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64|Linux/ARM64) ;;
+          *) echo "Unsupported archive runner: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
+          { echo 'ContainerScan needs Python 3.11 or later on the runner.' >&2; exit 1; }
+        [[ "$ENFORCE" == true || "$ENFORCE" == false ]]
+        [[ -f "$ARCHIVE" ]] || { echo 'Docker archive is missing.' >&2; exit 1; }
+        [[ -z "$GRYPE_IGNORE_FILE" || -f "$GRYPE_IGNORE_FILE" ]] || { echo 'Grype ignore file is missing.' >&2; exit 1; }
+        [[ -z "$TRIVY_IGNORE_FILE" || -f "$TRIVY_IGNORE_FILE" ]] || { echo 'Trivy ignore file is missing.' >&2; exit 1; }
+        # Teams need each exception's digest before they can enforce, so show it
+        # in the job summary rather than asking them to work it out.
+        digest_rows=()
+        verify_digest() {
+          local label="$1" input="$2" expected="$3" actual="$4"
+          digest_rows+=("| $label | \`$input\` | \`$actual\` |")
+          [[ "$ENFORCE" == true ]] || return 0
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "$label needs a trusted lowercase SHA-256 for enforcement. Set $input to $actual after the exception is approved." >&2; exit 1; }
+          [[ "$actual" == "$expected" ]] || { echo "$label does not match its trusted SHA-256. Its SHA-256 is $actual. Update $input only if this change was approved." >&2; exit 1; }
+        }
+        if [[ -n "$GRYPE_IGNORE_FILE" ]]; then
+          verify_digest 'Grype ignore file' grype-ignore-file-sha256 "$GRYPE_IGNORE_FILE_SHA256" "$(sha256sum -- "$GRYPE_IGNORE_FILE" | cut -d ' ' -f 1)"
+        fi
+        if [[ -n "$TRIVY_IGNORE_FILE" ]]; then
+          verify_digest 'Trivy ignore file' trivy-ignore-file-sha256 "$TRIVY_IGNORE_FILE_SHA256" "$(sha256sum -- "$TRIVY_IGNORE_FILE" | cut -d ' ' -f 1)"
+        fi
+        if [[ -n "$TRIVY_SKIP_DIRS" ]]; then
+          verify_digest 'Trivy skip directories' trivy-skip-dirs-sha256 "$TRIVY_SKIP_DIRS_SHA256" "$(printf %s "$TRIVY_SKIP_DIRS" | sha256sum | cut -d ' ' -f 1)"
+        fi
+        if (( ${#digest_rows[@]} )); then
+          {
+            printf '### Exception digests\n\n| Exception | Input | SHA-256 |\n| --- | --- | --- |\n'
+            printf '%s\n' "${digest_rows[@]}"
+            printf '\nAn enforced scan uses an exception only when this digest is set in the protected workflow.\n\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+        [[ "$MAX_ARCHIVE_BYTES" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid archive size limit.' >&2; exit 1; }
+        archive_bytes=$(stat -c %s -- "$ARCHIVE")
+        (( archive_bytes <= MAX_ARCHIVE_BYTES )) || { echo 'Docker archive exceeds the configured safety limit.' >&2; exit 1; }
+        report_dir="$(mktemp -d "$RUNNER_TEMP/containerscan.XXXXXXXX")"
+        printf 'report-dir=%s\n' "$report_dir" >> "$GITHUB_OUTPUT"
+
+    - id: grype
+      name: Scan with checksum-pinned Grype
+      shell: bash
+      continue-on-error: true
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ARCHIVE: ${{ inputs.archive }}
+        GRYPE_IGNORE_FILE: ${{ inputs.grype-ignore-file }}
+        REPORT_DIR: ${{ steps.prepare.outputs.report-dir }}
+      run: |
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64) arch=amd64 ;;
+          Linux/ARM64) arch=arm64 ;;
+          *) echo "Unsupported Grype runner: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        binary="$REPORT_DIR/.bin/grype"
+        python3 "$ACTION_PATH/ci/scanner_release.py" --scanner grype install \
+          --manifest "$ACTION_PATH/ci/grype-version.json" --arch "$arch" --output "$binary"
+        trap 'rm -f -- "$binary"' EXIT
+        status=0
+        ignore_args=()
+        if [[ -n "$GRYPE_IGNORE_FILE" ]]; then
+          ignore_args+=(--ignore-file "$GRYPE_IGNORE_FILE")
+        fi
+        python3 "$ACTION_PATH/ci/grype_archive.py" \
+          "$binary" "$ARCHIVE" "$REPORT_DIR/grype.sarif" "${ignore_args[@]}" || status=$?
+        python3 "$ACTION_PATH/ci/archive_provenance.py" grype "$binary" \
+          "$REPORT_DIR/grype-provenance.json" \
+          --manifest "$ACTION_PATH/ci/grype-version.json" || status=3
+        case "$status" in
+          0) outcome=success ;;
+          2) outcome=failure ;;
+          *) outcome=error ;;
+        esac
+        printf 'outcome=%s\n' "$outcome" >> "$GITHUB_OUTPUT"
+        exit "$status"
+
+    - id: install-trivy
+      name: Install checksum-pinned Trivy
+      shell: bash
+      continue-on-error: true
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64) arch=amd64 ;;
+          Linux/ARM64) arch=arm64 ;;
+          *) echo "Unsupported runner for archive scanning: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        binary_dir="$(mktemp -d "$RUNNER_TEMP/containerscan-trivy.XXXXXXXX")"
+        binary="$binary_dir/trivy"
+        python3 "$ACTION_PATH/ci/scanner_release.py" --scanner trivy install \
+          --manifest "$ACTION_PATH/ci/trivy-version.json" --arch "$arch" --output "$binary"
+        printf 'binary=%s\n' "$binary" >> "$GITHUB_OUTPUT"
+
+    - id: trivy
+      name: Scan archive with checksum-pinned Trivy
+      if: steps.install-trivy.outcome == 'success'
+      shell: bash
+      continue-on-error: true
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ARCHIVE: ${{ inputs.archive }}
+        REPORT_DIR: ${{ steps.prepare.outputs.report-dir }}
+        TRIVY_BINARY: ${{ steps.install-trivy.outputs.binary }}
+        TRIVY_IGNORE_FILE: ${{ inputs.trivy-ignore-file }}
+        TRIVY_SKIP_DIRS: ${{ inputs.trivy-skip-dirs }}
+      run: |
+        binary="$TRIVY_BINARY"
+        ignore_file="$TRIVY_IGNORE_FILE"
+        skip_dirs="$TRIVY_SKIP_DIRS"
+        while IFS='=' read -r name _; do
+          [[ "$name" == TRIVY_* ]] && unset "$name"
+        done < <(env)
+        runtime="$(mktemp -d "$RUNNER_TEMP/containerscan-trivy-run.XXXXXXXX")"
+        trap 'rm -rf -- "$runtime" "$(dirname -- "$binary")"' EXIT
+        args=(python3 "$ACTION_PATH/ci/trivy_archive.py" "$binary" "$ARCHIVE"
+          "$REPORT_DIR/trivy.sarif" --cache-dir "$runtime/cache" --exit-code 1)
+        if [[ -n "$ignore_file" ]]; then args+=(--ignore-file "$ignore_file"); fi
+        IFS=',' read -ra directories <<< "$skip_dirs"
+        for directory in "${directories[@]}"; do
+          [[ -z "$directory" ]] && continue
+          if [[ "$directory" != /* || "$directory" == / || "$directory" == *'..'* ||
+                "$directory" == *'*'* || "$directory" == *'?'* || "$directory" == *'['* ]]; then
+            printf 'Unsafe Trivy skip directory: %s\n' "$directory" >&2
+            exit 2
+          fi
+          args+=(--skip-dir "$directory")
+        done
+        status=0
+        "${args[@]}" || status=$?
+        python3 "$ACTION_PATH/ci/archive_provenance.py" trivy "$binary" \
+          "$REPORT_DIR/trivy-provenance.json" \
+          --manifest "$ACTION_PATH/ci/trivy-version.json" \
+          --cache-dir "$runtime/cache" || status=3
+        case "$status" in
+          0) outcome=success ;;
+          1) outcome=failure ;;
+          *) outcome=error ;;
+        esac
+        printf 'outcome=%s\n' "$outcome" >> "$GITHUB_OUTPUT"
+        exit "$status"
+
+    - id: report
+      name: Combine results and enforce decision
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        REPORT_DIR: ${{ steps.prepare.outputs.report-dir }}
+        GRYPE_OUTCOME: ${{ steps.grype.outputs.outcome || steps.grype.outcome }}
+        TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+        ENFORCE: ${{ inputs.enforce }}
+      run: |
+        python3 "$ACTION_PATH/ci/archive_report.py" "$REPORT_DIR" "$GRYPE_OUTCOME" "$TRIVY_OUTCOME" "$ENFORCE"

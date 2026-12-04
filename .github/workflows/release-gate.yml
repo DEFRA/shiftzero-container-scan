@@ -1,0 +1,288 @@
+name: ContainerScan release gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_list:
+        description: Repository path to the digest-pinned candidate image list
+        required: true
+        type: string
+      baseline:
+        description: Repository path to the deployed release baseline JSON
+        required: true
+        type: string
+      baseline_sha256:
+        description: Trusted SHA-256 of the deployed baseline
+        required: true
+        type: string
+      verified_fixes:
+        description: Repository path to reviewer-confirmed fixes JSON
+        required: false
+        type: string
+      verified_fixes_sha256:
+        description: Trusted SHA-256 of reviewer-confirmed fixes when supplied
+        required: false
+        type: string
+      allowed_registries:
+        description: Comma-separated registry hostnames approved for this scan
+        required: true
+        type: string
+      registry:
+        description: Private registry hostname (optional)
+        type: string
+  workflow_call:
+    inputs:
+      image_list:
+        required: true
+        type: string
+      baseline:
+        required: true
+        type: string
+      baseline_sha256:
+        required: true
+        type: string
+      verified_fixes:
+        required: false
+        type: string
+      verified_fixes_sha256:
+        type: string
+      allowed_registries:
+        required: true
+        type: string
+      registry:
+        type: string
+      scanner_repository:
+        description: Central ContainerScan repository when calling from another repository
+        type: string
+      scanner_ref:
+        description: Full commit SHA of the central ContainerScan repository
+        type: string
+    secrets:
+      REGISTRY_USERNAME:
+        required: false
+      REGISTRY_PASSWORD:
+        required: false
+      NVD_API_KEY:
+        required: false
+      SCANNER_READ_TOKEN:
+        required: false
+    outputs:
+      decision:
+        description: Original ContainerScan enforcement decision
+        value: ${{ jobs.scan.outputs.decision }}
+      report_url:
+        description: Link to the ContainerScan report artifact
+        value: ${{ jobs.scan.outputs.report_url }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  APPROVED_SCANNER_REPOSITORY: DEFRA/shiftzero-container-scan
+  REVIEW_ENVIRONMENT: containerscan-review
+  APPROVAL_COUNT_FILTER: >-
+    [.[] | select(.state == "approved" and any(.environments[]?; .name == $environment))] | length
+
+jobs:
+  scan:
+    name: Scan candidate and publish reports
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      decision: ${{ steps.decision.outputs.decision }}
+      report_url: ${{ steps.artifact.outputs.artifact-url }}
+      previous_approvals: ${{ steps.protection.outputs.previous_approvals }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: '3.11.18'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.1'
+      - name: Validate the shared scanner revision
+        env:
+          CALLER_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCANNER_REPOSITORY: ${{ inputs.scanner_repository }}
+          SCANNER_REF: ${{ inputs.scanner_ref }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ "$EVENT_NAME" == pull_request && -z "$SCANNER_REPOSITORY" ]]; then
+            printf '::error::Pull request gates must use the approved scanner repository pinned to a commit SHA.\n'
+            exit 1
+          elif [[ -z "$SCANNER_REPOSITORY" ]]; then
+            if [[ "${CALLER_REPOSITORY,,}" != "${APPROVED_SCANNER_REPOSITORY,,}" ]]; then
+              printf '::error::External callers must use the approved shared ContainerScan repository.\n'
+              exit 1
+            fi
+          elif [[ "${SCANNER_REPOSITORY,,}" != "${APPROVED_SCANNER_REPOSITORY,,}" ]]; then
+            printf '::error::The shared scanner repository is not approved.\n'
+            exit 1
+          elif [[ ! "$SCANNER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf '::error::Pin the shared ContainerScan checkout to a 40-character commit SHA.\n'
+            exit 1
+          elif [[ "${SCANNER_REPOSITORY,,}" != "${WORKFLOW_REPOSITORY,,}" || "$SCANNER_REF" != "$WORKFLOW_SHA" ]]; then
+            printf '::error::The scanner checkout must match the repository and commit of this reusable workflow.\n'
+            exit 1
+          fi
+      - name: Check out the shared scanner
+        if: inputs.scanner_repository != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          token: ${{ secrets.SCANNER_READ_TOKEN || github.token }}
+          path: .containerscan-tool
+          persist-credentials: false
+      - name: Locate the scanner
+        env:
+          SCANNER_REPOSITORY: ${{ inputs.scanner_repository }}
+        run: |
+          scanner_dir="$GITHUB_WORKSPACE"
+          if [[ -n "$SCANNER_REPOSITORY" ]]; then scanner_dir="$GITHUB_WORKSPACE/.containerscan-tool"; fi
+          printf 'SCANNER_DIR=%s\n' "$scanner_dir" >> "$GITHUB_ENV"
+      - name: Install pinned dependencies and scanners
+        run: '"$SCANNER_DIR/setup.sh" --venv-dir "$RUNNER_TEMP/containerscan-venv"'
+        env:
+          CONTAINERSCAN_PYTHON: python
+      - name: Sign in to a private registry
+        if: (inputs.registry != '' || vars.CONTAINERSCAN_REGISTRY != '') && (github.event_name != 'pull_request' || inputs.scanner_repository != '')
+        env:
+          ALLOWED_REGISTRIES: ${{ inputs.allowed_registries }}
+          REGISTRY: ${{ inputs.registry || vars.CONTAINERSCAN_REGISTRY }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          if [[ -z "$REGISTRY_USERNAME" || -z "$REGISTRY_PASSWORD" ]]; then
+            printf '::error::Set REGISTRY_USERNAME and REGISTRY_PASSWORD for private registry scans.\n'
+            exit 1
+          fi
+          REGISTRY="$(python3 "$SCANNER_DIR/ci/workflow_guard.py" "$REGISTRY" "$ALLOWED_REGISTRIES")"
+          printf '%s' "$REGISTRY_PASSWORD" |
+            docker login --username "$REGISTRY_USERNAME" --password-stdin -- "$REGISTRY"
+      - name: Run ContainerScan in enforcement mode
+        id: scan
+        env:
+          IMAGE_LIST: ${{ inputs.image_list }}
+          BASELINE: ${{ inputs.baseline }}
+          BASELINE_SHA256: ${{ inputs.baseline_sha256 }}
+          VERIFIED_FIXES: ${{ inputs.verified_fixes }}
+          VERIFIED_FIXES_SHA256: ${{ inputs.verified_fixes_sha256 }}
+          ALLOWED_REGISTRIES: ${{ inputs.allowed_registries }}
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: |
+          source "$RUNNER_TEMP/containerscan-venv/bin/activate"
+          report_dir="$RUNNER_TEMP/containerscan-release"
+          mkdir -p "$report_dir"
+          args=(--image-list "$IMAGE_LIST" --baseline "$BASELINE" \
+            --baseline-sha256 "$BASELINE_SHA256" --output-dir "$report_dir")
+          IFS=',' read -ra registries <<< "$ALLOWED_REGISTRIES"
+          for registry in "${registries[@]}"; do
+            [[ -n "$registry" ]] && args+=(--allowed-registry "$registry")
+          done
+          if [[ -n "$VERIFIED_FIXES" ]]; then
+            args+=(--verified-fixes "$VERIFIED_FIXES" \
+              --verified-fixes-sha256 "$VERIFIED_FIXES_SHA256")
+          fi
+          scan_exit=0
+          python "$SCANNER_DIR/containerscan.py" "${args[@]}" --scanner both --release-policy enforce \
+            --skip-scanner-version-check > "$report_dir/scan.log" 2>&1 || scan_exit=$?
+          printf 'exit_code=%s\n' "$scan_exit" >> "$GITHUB_OUTPUT"
+      - name: Sign out of the private registry
+        if: ${{ always() && (inputs.registry != '' || vars.CONTAINERSCAN_REGISTRY != '') }}
+        env:
+          REGISTRY: ${{ inputs.registry || vars.CONTAINERSCAN_REGISTRY }}
+        run: docker logout -- "$REGISTRY" || true
+      - name: Publish available reports
+        id: artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        with:
+          name: containerscan-release-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/containerscan-release/scan_results.xlsx
+            ${{ runner.temp }}/containerscan-release/scan_results.csv
+            ${{ runner.temp }}/containerscan-release/release-policy.json
+            ${{ runner.temp }}/containerscan-release/release-baseline.json
+            ${{ runner.temp }}/containerscan-release/failed_scans.txt
+            ${{ runner.temp }}/containerscan-release/scan.log
+      - name: Read the enforcement decision
+        id: decision
+        env:
+          SCAN_EXIT: ${{ steps.scan.outputs.exit_code }}
+        run: |
+          source "$RUNNER_TEMP/containerscan-venv/bin/activate"
+          decision="$(PYTHONPATH="$SCANNER_DIR" python -m ci.release_gate "$RUNNER_TEMP/containerscan-release" "$SCAN_EXIT")"
+          printf 'decision=%s\n' "$decision" >> "$GITHUB_OUTPUT"
+          printf '### ContainerScan\n\nPolicy: new vendor-confirmed, fixable Critical findings.\n\nRelease decision: **%s**\n' "$decision" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$decision" == fail ]]; then
+            printf '::error::ContainerScan blocked the release. Review the report artifact.\n'
+            exit 1
+          fi
+      - name: Confirm the review environment is protected
+        id: protection
+        if: steps.decision.outputs.decision == 'review_required'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/environments/$REVIEW_ENVIRONMENT" \
+            | jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length > 0))' > /dev/null; then
+            printf '::error::Configure required reviewers and prevent self-review for the containerscan-review environment.\n'
+            exit 1
+          fi
+          previous_approvals="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            | jq -e --arg environment "$REVIEW_ENVIRONMENT" "$APPROVAL_COUNT_FILTER")"
+          printf 'previous_approvals=%s\n' "$previous_approvals" >> "$GITHUB_OUTPUT"
+
+  review:
+    name: Approve findings in the ContainerScan workbook
+    needs: scan
+    if: needs.scan.outputs.decision == 'review_required'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    environment:
+      name: containerscan-review
+      url: ${{ needs.scan.outputs.report_url }}
+    steps:
+      - name: Verify an explicit approval for this scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_APPROVALS: ${{ needs.scan.outputs.previous_approvals }}
+        run: |
+          current_approvals="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            | jq -e --arg environment "$REVIEW_ENVIRONMENT" "$APPROVAL_COUNT_FILTER")"
+          if [[ ! "$PREVIOUS_APPROVALS" =~ ^[0-9]+$ || "$current_approvals" -le "$PREVIOUS_APPROVALS" ]]; then
+            printf '::error::The review environment has no new explicit approval for this scan.\n'
+            exit 1
+          fi
+
+  gate:
+    name: ContainerScan deployment gate
+    needs: [scan, review]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require a pass or an approved review
+        env:
+          SCAN_RESULT: ${{ needs.scan.result }}
+          DECISION: ${{ needs.scan.outputs.decision }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+        run: |
+          case "$SCAN_RESULT:$DECISION:$REVIEW_RESULT" in
+            success:pass:skipped|success:review_required:success) ;;
+            *)
+              printf '::error::ContainerScan did not authorize deployment. Review the scan and approval jobs.\n'
+              exit 1
+              ;;
+          esac

@@ -1,0 +1,25 @@
+name: Syft updates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '32 6 * * *'
+  workflow_dispatch:
+    inputs:
+      open_pr:
+        description: Open an update PR if the GitHub App is configured
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan-update:
+    uses: ./.github/workflows/scanner-update.yml
+    with:
+      scanner: syft
+      label: Syft
+      open_pr: ${{ inputs.open_pr == true }}

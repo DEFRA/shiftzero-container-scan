@@ -1,0 +1,189 @@
+name: Archive scan parity
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - action.yml
+      - ci/archive_provenance.py
+      - ci/archive_report.py
+      - ci/scanner_release.py
+      - ci/grype_archive.py
+      - ci/trivy_archive.py
+      - .github/workflows/archive-parity.yml
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: DEFRA/defra-docker-node
+          ref: c5039f499d266473eae4c44710c2e046e4441f6f
+          path: reference
+          persist-credentials: false
+      - name: Build one Defra production variant
+        working-directory: reference
+        run: |
+          docker build --target production --platform linux/amd64 \
+            --build-arg BASE_VERSION=24.23.0-alpine3.24 \
+            --build-arg DEFRA_VERSION=3.2.12 --build-arg NPM_VERSION=12.2.3 \
+            --tag containerscan-parity:local .
+          docker save --output ../parity-image.tar containerscan-parity:local
+          sha256sum ../parity-image.tar | tee "$RUNNER_TEMP/archive.sha256"
+      - id: grype
+        name: Reference Grype scan
+        uses: anchore/scan-action@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2  # v7.4.0
+        continue-on-error: true
+        with:
+          image: docker-archive:parity-image.tar
+          fail-build: 'true'
+          severity-cutoff: medium
+          only-fixed: 'true'
+      - id: trivy
+        name: Reference Trivy scan
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1  # 0.35.0
+        continue-on-error: true
+        with:
+          input: parity-image.tar
+          scan-type: image
+          format: sarif
+          output: reference-trivy.sarif
+          exit-code: '1'
+          vuln-type: os,library
+          severity: CRITICAL,HIGH,MEDIUM
+          ignore-unfixed: 'true'
+          trivyignores: reference/.trivyignore.yaml
+          skip-dirs: /usr/local/lib/node_modules/npm
+      - name: Create Grype ignore contract fixture
+        run: |
+          printf '%s\n' '{"ignore":[{"vulnerability":"CVE-1900-0001"}]}' \
+            > "$RUNNER_TEMP/grype-ignore-contract.json"
+      - id: shadow
+        name: ContainerScan shadow check
+        uses: ./
+        with:
+          archive: parity-image.tar
+          grype-ignore-file: ${{ runner.temp }}/grype-ignore-contract.json
+          trivy-ignore-file: reference/.trivyignore.yaml
+          trivy-skip-dirs: /usr/local/lib/node_modules/npm
+          enforce: 'false'
+      - name: Compare decisions and scanner evidence
+        env:
+          GRYPE_OUTCOME: ${{ steps.grype.outcome }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+          GRYPE_REPORT: ${{ steps.grype.outputs.sarif }}
+          REPORT_DIR: ${{ steps.shadow.outputs.report-dir }}
+          DECISION: ${{ steps.shadow.outputs.decision }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+          from ci.archive_report import read_scan
+
+          folder = Path(os.environ['REPORT_DIR'])
+          evidence = json.loads((folder / 'decision.json').read_text())
+          for scanner in ('grype', 'trivy'):
+              report = json.loads((folder / f'{scanner}.sarif').read_text())
+              expected = json.loads(Path(f'ci/{scanner}-version.json').read_text())['version']
+              versions = {run['tool']['driver']['version'].removeprefix('v') for run in report['runs']}
+              assert versions == {expected}, f'The archive action used a different {scanner} binary'
+          statuses = []
+          for scanner, reference in [('Grype', os.environ['GRYPE_REPORT']),
+                                     ('Trivy', 'reference-trivy.sarif')]:
+              key = scanner.lower()
+              outcome = os.environ[f'{key.upper()}_OUTCOME']
+              baseline = read_scan(Path(reference), scanner, outcome)
+              shadow_outcome = evidence['scanners'][key]['outcome']
+              assert shadow_outcome == outcome, f'{scanner} native outcome differs'
+              shadow = read_scan(folder / f'{key}.sarif', scanner, shadow_outcome)
+              assert baseline.status != 'incomplete', f'{scanner} reference scan was incomplete'
+              assert shadow.status == baseline.status, f'{scanner} scan status differs'
+              assert Counter(shadow.findings) == Counter(baseline.findings), f'{scanner} findings differ'
+              statuses.append(baseline.status)
+              print(f'{scanner} reference and ContainerScan agree ({len(shadow.findings)} findings)')
+          expected = 'block' if 'block' in statuses else 'pass'
+          assert os.environ['DECISION'] == expected, 'The build decisions differ'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              out.write(f'\nReference and ContainerScan agree on the build decision **{expected}**.\n')
+          PY
+      - id: grype-ignore-policy
+        name: Build a matching Grype ignore policy
+        env:
+          REPORT_DIR: ${{ steps.shadow.outputs.report-dir }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from ci.archive_report import read_scan
+
+          report_dir = Path(os.environ['REPORT_DIR'])
+          advisories = sorted({
+              finding.advisory
+              for finding in read_scan(report_dir / 'grype.sarif', 'Grype', 'failure').findings
+          })
+          policy = Path(os.environ['RUNNER_TEMP']) / 'grype-ignore-matching.json'
+          policy.write_text(
+              json.dumps({'ignore': [{'vulnerability': advisory} for advisory in advisories]}) + '\n',
+              encoding='utf-8',
+          )
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'has-findings={str(bool(advisories)).lower()}\n')
+          PY
+      - name: Prove Grype honours the matching ignore policy
+        if: steps.grype-ignore-policy.outputs.has-findings == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/grype-ignore-test"
+          python3 ci/scanner_release.py --scanner grype install \
+            --manifest ci/grype-version.json --arch amd64 \
+            --output "$RUNNER_TEMP/grype-ignore-test/grype"
+          python3 ci/grype_archive.py \
+            "$RUNNER_TEMP/grype-ignore-test/grype" parity-image.tar \
+            "$RUNNER_TEMP/grype-ignore-test/grype.sarif" \
+            --ignore-file "$RUNNER_TEMP/grype-ignore-matching.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          report = Path(os.environ['RUNNER_TEMP']) / 'grype-ignore-test/grype.sarif'
+          results = [
+              result
+              for run in json.loads(report.read_text(encoding='utf-8'))['runs']
+              for result in run.get('results', [])
+          ]
+          assert not results, 'An approved Grype advisory still appears in the report'
+          PY
+      - name: Create invalid archive for failure test
+        run: printf 'Invalid Docker archive\n' > incorrect-image.tar
+      - id: incomplete
+        name: Check fail-closed behaviour
+        uses: ./
+        continue-on-error: true
+        with:
+          archive: incorrect-image.tar
+      - name: Verify incomplete scans fail the step
+        env:
+          ACTION_OUTCOME: ${{ steps.incomplete.outcome }}
+          DECISION: ${{ steps.incomplete.outputs.decision }}
+        run: |
+          [[ "$ACTION_OUTCOME" == failure && "$DECISION" == incomplete ]]
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        if: always() && steps.shadow.outputs.report-dir != ''
+        with:
+          name: archive-parity
+          retention-days: 14
+          path: |
+            ${{ steps.shadow.outputs.report-dir }}
+            ${{ runner.temp }}/archive.sha256
+            ${{ runner.temp }}/grype-ignore-matching.json
+            ${{ runner.temp }}/grype-ignore-test/grype.sarif

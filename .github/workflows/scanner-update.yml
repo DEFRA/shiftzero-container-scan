@@ -1,0 +1,370 @@
+name: Verify archive scanner updates
+
+on:
+  workflow_call:
+    inputs:
+      scanner:
+        required: true
+        type: string
+      label:
+        required: true
+        type: string
+      open_pr:
+        type: boolean
+        default: false
+      publish_releases:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  SCANNER: ${{ inputs.scanner }}
+  SCANNER_LABEL: ${{ inputs.label }}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: archive-scanner-${{ inputs.scanner }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Select ${{ inputs.label }} versions
+    if: github.event_name == 'pull_request' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      current: ${{ steps.plan.outputs.current }}
+      candidate: ${{ steps.plan.outputs.candidate }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Plan comparison
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$SCANNER" == grype || "$SCANNER" == trivy || "$SCANNER" == syft ]]
+          manifest="ci/$SCANNER-version.json"
+          current="$RUNNER_TEMP/current.json"
+          candidate="$RUNNER_TEMP/candidate.json"
+          mode=discover
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == push ]]; then
+            if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+              printf '::error::Cannot resolve the base commit for the scanner update.\n'
+              exit 1
+            fi
+            if [[ "$GITHUB_EVENT_NAME" == push ]] && git diff --quiet "$BASE_SHA" HEAD -- "$manifest"; then
+              exit 0
+            fi
+            if git diff --quiet "$BASE_SHA" HEAD -- "$manifest" action.yml \
+              ci/archive_report.py ci/scanner_release.py ci/compare_scanners.py ci/compare_syft.py ci/grype_archive.py ci/trivy_archive.py \
+              ci/scanner-update-pr.sh .github/workflows/scanner-update.yml .github/workflows/"$SCANNER-update.yml"; then
+              exit 0
+            fi
+            if git show "$BASE_SHA:$manifest" > "$current" 2>/dev/null; then
+              if ! cmp -s "$current" "$manifest"; then
+                cp "$manifest" "$candidate"
+                mode=update
+              fi
+            else
+              cp "$manifest" "$current"
+              mode=introduce
+            fi
+          else
+            cp "$manifest" "$current"
+          fi
+
+          if [[ "$mode" != update ]]; then
+            python3 -m ci.scanner_release --scanner "$SCANNER" candidate --current "$current" --output "$candidate"
+            if [[ ! -f "$candidate" ]]; then
+              printf 'No newer stable scanner release found.\n'
+              [[ "$mode" == introduce ]] || exit 0
+              cp "$current" "$candidate"
+            fi
+          fi
+
+          version=$(jq -er '.version | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$candidate")
+          if [[ "$mode" == update ]]; then
+            old_version=$(jq -er '.version | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$current")
+            if ! python3 - "$old_version" "$version" <<'PY'
+          import sys
+
+          old, new = (tuple(map(int, version.split('.'))) for version in sys.argv[1:])
+          sys.exit(new <= old)
+          PY
+            then
+              printf '::error::The scanner pin must advance to a newer release.\n'
+              exit 1
+            fi
+          fi
+          printf 'mode=%s\ncurrent=%s\ncandidate=%s\nversion=%s\n' \
+            "$mode" "$(jq -c . "$current")" "$(jq -c . "$candidate")" "$version" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify downloads and compare ${{ inputs.label }} scans
+    needs: plan
+    if: needs.plan.outputs.mode != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      decision: ${{ steps.compare.outputs.decision }}
+      evidence_url: ${{ steps.evidence.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - name: Verify current and candidate release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT: ${{ needs.plan.outputs.current }}
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+        run: |
+          root="$RUNNER_TEMP/scanner-update"
+          mkdir -p "$root/evidence" "$root/bin"
+          printf '%s\n' "$CURRENT" > "$root/evidence/current.json"
+          printf '%s\n' "$CANDIDATE" > "$root/evidence/candidate.json"
+          for manifest in current candidate; do
+            for arch in amd64 arm64; do
+              python3 -m ci.scanner_release --scanner "$SCANNER" install \
+                --manifest "$root/evidence/$manifest.json" --arch "$arch" \
+                --output "$root/bin/$manifest-$arch" --verify-release
+            done
+          done
+      - name: Prove a bad download is rejected before installation
+        run: |
+          root="$RUNNER_TEMP/scanner-update"
+          printf 'This file is deliberately invalid.\n' > "$root/corrupt.tar.gz"
+          if python3 -m ci.scanner_release --scanner "$SCANNER" install --manifest "$root/evidence/candidate.json" \
+            --arch amd64 --archive "$root/corrupt.tar.gz" --output "$root/bin/corrupt" \
+            > "$root/evidence/checksum-rejection.log" 2>&1; then
+            printf '::error::The installer accepted a corrupt release archive.\n'
+            exit 1
+          fi
+          grep -F 'SHA-256 checksum mismatch' "$root/evidence/checksum-rejection.log"
+          test ! -e "$root/bin/corrupt"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: DEFRA/defra-docker-node
+          ref: c5039f499d266473eae4c44710c2e046e4441f6f
+          path: reference
+          persist-credentials: false
+      - name: Prepare the Node and Debian archives
+        working-directory: reference
+        env:
+          DEBIAN_IMAGE: debian@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
+        run: |
+          root="$RUNNER_TEMP/scanner-update"
+          docker build --target production --platform linux/amd64 \
+            --build-arg BASE_VERSION=24.23.0-alpine3.24 \
+            --build-arg DEFRA_VERSION=3.2.12 --build-arg NPM_VERSION=12.2.3 \
+            --tag scanner-update-node:local .
+          docker save --output "$root/node.tar" scanner-update-node:local
+          docker pull --platform linux/amd64 "$DEBIAN_IMAGE"
+          docker save --output "$root/debian.tar" "$DEBIAN_IMAGE"
+      - name: Compare pinned scanner outputs
+        id: compare
+        run: |
+          root="$RUNNER_TEMP/scanner-update"
+          if [[ "$SCANNER" == syft ]]; then
+            node_status=0
+            python3 -m ci.compare_syft --baseline "$root/bin/current-amd64" \
+              --candidate "$root/bin/candidate-amd64" --archive "$root/node.tar" \
+              --output-dir "$root/evidence/node" || node_status=$?
+            debian_status=0
+            python3 -m ci.compare_syft --baseline "$root/bin/current-amd64" \
+              --candidate "$root/bin/candidate-amd64" --archive "$root/debian.tar" \
+              --output-dir "$root/evidence/debian" || debian_status=$?
+            case "$node_status:$debian_status" in
+              0:0) decision=unchanged ;;
+              0:1|1:0|1:1) decision=review_required ;;
+              *) printf '::error::One or more Syft comparisons were incomplete.\n'; exit 1 ;;
+            esac
+            printf 'decision=%s\n' "$decision" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          compare=(python3 -m ci.compare_scanners --scanner "$SCANNER" --baseline "$root/bin/current-amd64"
+            --candidate "$root/bin/candidate-amd64" --cache-dir "$root/db")
+          node_policy=()
+          if [[ "$SCANNER" == trivy ]]; then
+            node_policy=(--ignore-file reference/.trivyignore.yaml --skip-dirs /usr/local/lib/node_modules/npm)
+          fi
+          node_status=0
+          "${compare[@]}" --archive "$root/node.tar" --output-dir "$root/evidence/node" "${node_policy[@]}" || node_status=$?
+          debian_status=0
+          "${compare[@]}" --archive "$root/debian.tar" --output-dir "$root/evidence/debian" --reuse-db \
+            || debian_status=$?
+          case "$node_status:$debian_status" in
+            0:0) decision=unchanged ;;
+            0:1|1:0|1:1) decision=review_required ;;
+            3:0|3:1|3:3|0:3|1:3) decision=gate_changed ;;
+            *)
+              printf '::error::One or more scanner comparisons were incomplete.\n'
+              exit 1
+              ;;
+          esac
+          printf 'decision=%s\n' "$decision" >> "$GITHUB_OUTPUT"
+      - name: Attach verification evidence
+        id: evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        with:
+          name: ${{ inputs.scanner }}-update-${{ needs.plan.outputs.version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scanner-update/evidence
+          if-no-files-found: warn
+          # Release notes link to this evidence, so keep it for the longest period GitHub allows.
+          retention-days: 90
+
+  gate:
+    name: ${{ inputs.label }} update gate
+    needs: [plan, verify]
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require an intact comparison before updating the pin
+        env:
+          PLAN: ${{ needs.plan.result }}
+          VERIFY: ${{ needs.verify.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          DECISION: ${{ needs.verify.outputs.decision }}
+        run: |
+          case "$PLAN:$VERIFY:$MODE:$DECISION" in
+            success:skipped::|success:success:*:unchanged|success:success:*:review_required)
+              ;;
+            success:success:discover:gate_changed|success:success:introduce:gate_changed)
+              printf '::warning::The candidate changed a gate decision. The existing pin is held.\n'
+              ;;
+            success:success:update:gate_changed)
+              printf '::error::The candidate changed a gate decision. The existing pin is held.\n'
+              exit 1
+              ;;
+            *)
+              printf '::error::Scanner update verification did not complete.\n'
+              exit 1
+              ;;
+          esac
+
+  propose:
+    name: Open a ${{ inputs.label }} update PR
+    needs: [plan, verify, gate]
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.open_pr)) &&
+      needs.plan.outputs.mode == 'discover' &&
+      vars.SCANNER_UPDATER_APP_CLIENT_ID != ''
+    runs-on: ubuntu-24.04
+    environment: scanner-updater
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - name: Create repository-scoped GitHub App token
+        id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.SCANNER_UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SCANNER_UPDATER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Propose verified pin
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          DECISION: ${{ needs.verify.outputs.decision }}
+          EVIDENCE_URL: ${{ needs.verify.outputs.evidence_url }}
+        run: bash ci/scanner-update-pr.sh
+
+  publish:
+    name: Publish the reviewed ${{ inputs.label }} release
+    needs: [plan, verify, gate]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.plan.outputs.mode == 'update' &&
+      inputs.publish_releases &&
+      inputs.scanner != 'syft'
+    runs-on: ubuntu-24.04
+    environment: scanner-updater
+    timeout-minutes: 5
+    steps:
+      - name: Create repository-scoped GitHub App token
+        id: app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.SCANNER_UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SCANNER_UPDATER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: read
+      - name: Require review and publish a versioned release
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          EVIDENCE_URL: ${{ needs.verify.outputs.evidence_url }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq ".[] | select(.merged_at and .merge_commit_sha == \"$GITHUB_SHA\") | .number")
+          [[ "$pr" =~ ^[0-9]+$ ]] || { printf '::error::No unique merged PR for this commit.\n'; exit 1; }
+          details=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr")
+          jq -e --arg branch "$BASE_BRANCH" '.merged == true and .base.ref == $branch' <<< "$details" > /dev/null
+          head=$(jq -er '.head.sha' <<< "$details")
+          author=$(jq -er '.user.login' <<< "$details")
+          manifest="ci/$SCANNER-version.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$pr/files" |
+            jq -e --arg manifest "$manifest" 'add | length == 1 and all(.filename == $manifest)' > /dev/null || {
+              printf '::error::The merged update PR must change only the scanner pin.\n'
+              exit 1
+            }
+          reviewed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/contents/$manifest" \
+            -f ref="$head" --jq .content | base64 --decode | jq -cS .)
+          [[ "$reviewed" == "$(jq -cS . <<< "$CANDIDATE")" ]] || {
+            printf '::error::The reviewed pin differs from the candidate tested after merge.\n'
+            exit 1
+          }
+          contributors=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$pr/commits" |
+            jq -c '[add[] | .author.login, .committer.login | select(. != null)] | unique')
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$pr/reviews" |
+            jq -e --arg head "$head" --arg author "$author" --argjson contributors "$contributors" '
+              add |
+              map(select(.user.login as $reviewer |
+                $reviewer != $author and
+                ($contributors | index($reviewer) | not) and
+                (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))) |
+              group_by(.user.login) |
+              any(.[] | max_by(.id); .state == "APPROVED" and .commit_id == $head)
+            ' > /dev/null || {
+              printf '::error::An independent approval of the last PR commit is required.\n'
+              exit 1
+            }
+          tag="archive-$SCANNER-v$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            published_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$published_commit" == "$GITHUB_SHA" ]] || exit 1
+            exit 0
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+            published_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$published_commit" == "$GITHUB_SHA" ]] || {
+              printf '::error::The existing release tag points to a different commit.\n'
+              exit 1
+            }
+          fi
+          notes="$RUNNER_TEMP/scanner-release.md"
+          printf 'The archive action now uses %s %s.\n\n[Verification evidence](%s) · [Reviewed change](%s/%s/pull/%s)\n' \
+            "$SCANNER_LABEL" "$VERSION" "$EVIDENCE_URL" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$pr" > "$notes"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Archive action with $SCANNER_LABEL $VERSION" --notes-file "$notes" --latest=false

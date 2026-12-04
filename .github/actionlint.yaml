@@ -1,0 +1,11 @@
+# GitHub added called-workflow identity fields before actionlint 1.7.12 learned them.
+# Keep these narrow ignores until the pinned linter models job.workflow_*.
+paths:
+  .github/workflows/proactive-scan.yml:
+    ignore:
+      - 'property "workflow_repository" is not defined in object type'
+      - 'property "workflow_sha" is not defined in object type'
+  .github/workflows/release-gate.yml:
+    ignore:
+      - 'property "workflow_repository" is not defined in object type'
+      - 'property "workflow_sha" is not defined in object type'

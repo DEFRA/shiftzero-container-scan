@@ -1,0 +1,101 @@
+# Azure DevOps Services steps template. Use after pushing the candidate image or
+# from a scheduled pipeline with an image list from the deployed release.
+
+parameters:
+  - name: image
+    type: string
+    default: ''
+  - name: image_list
+    type: string
+    default: ''
+  - name: baseline
+    type: string
+    default: ''
+  - name: allowed_registries
+    type: string
+    default: ''
+  - name: owner
+    type: string
+    default: ''
+  - name: verify_advisories
+    type: string
+    default: ''
+  - name: scanner_path
+    type: string
+    default: .
+
+steps:
+  - bash: |
+      set -euo pipefail
+      uv_version=0.11.1
+      uv_archive="$AGENT_TEMPDIRECTORY/uv-$uv_version.tar.gz"
+      uv_dir="$AGENT_TEMPDIRECTORY/uv-$uv_version"
+      case "$(uname -m)" in
+        x86_64)
+          uv_target=x86_64-unknown-linux-gnu
+          uv_sha256=7c0c8069053e6e99e5911ff32b916be571f3419cd8e11bd28fb7da2c7dcaa553
+          ;;
+        aarch64|arm64)
+          uv_target=aarch64-unknown-linux-gnu
+          uv_sha256=1340e62da1ee3c1109764340e1247e8a1a232c30dde4a0f0548976dcaa90f06d
+          ;;
+        *)
+          printf 'uv 0.11.1 is not pinned for architecture %s.\n' "$(uname -m)" >&2
+          exit 1
+          ;;
+      esac
+      curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+        --output "$uv_archive" \
+        "https://github.com/astral-sh/uv/releases/download/$uv_version/uv-$uv_target.tar.gz"
+      printf '%s  %s\n' "$uv_sha256" "$uv_archive" | sha256sum --check --strict
+      mkdir -p -- "$uv_dir"
+      tar --extract --gzip --file "$uv_archive" --strip-components=1 --directory "$uv_dir"
+      "$uv_dir/uv" --version
+      printf '##vso[task.prependpath]%s\n' "$uv_dir"
+    displayName: Install uv 0.11.1
+
+  - bash: |
+      set -euo pipefail
+      bash "$SCANNER_PATH/ci/proactive-scan.sh"
+    displayName: Scan the built or deployed images
+    env:
+      IMAGE: ${{ parameters.image }}
+      IMAGE_LIST: ${{ parameters.image_list }}
+      BASELINE: ${{ parameters.baseline }}
+      ALLOWED_REGISTRIES: ${{ parameters.allowed_registries }}
+      SCAN_OWNER: ${{ parameters.owner }}
+      VERIFY_ADVISORIES: ${{ parameters.verify_advisories }}
+      REPORT_DIR: $(Pipeline.Workspace)/containerscan-$(System.JobId)-$(System.JobAttempt)
+      ARTIFACT_URL: $(System.CollectionUri)$(System.TeamProjectId)/_build/results?buildId=$(Build.BuildId)
+      CONTAINERSCAN_PYTHON: python3.11
+      SCANNER_PATH: ${{ parameters.scanner_path }}
+
+  - bash: |
+      set -euo pipefail
+      summary="$REPORT_DIR/scan-summary.md"
+      if [[ ! -s "$summary" ]]; then
+        mkdir -p -- "$REPORT_DIR"
+        printf '### ShiftZero ContainerScan\n\nScan evidence unavailable. Check the pipeline log.\n' > "$summary"
+      fi
+      printf '##vso[task.uploadsummary]%s\n' "$summary"
+
+      publish_dir="$REPORT_DIR/artifact"
+      mkdir -p -- "$publish_dir"
+      for file in scan_results.xlsx release-policy.json release-baseline.json scan-summary.md failed_scans.txt; do
+        if [[ -s "$REPORT_DIR/$file" ]]; then
+          cp -- "$REPORT_DIR/$file" "$publish_dir/$file"
+        fi
+      done
+    displayName: Publish findings in the pipeline summary
+    condition: succeededOrFailed()
+    env:
+      REPORT_DIR: $(Pipeline.Workspace)/containerscan-$(System.JobId)-$(System.JobAttempt)
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish ContainerScan evidence
+    condition: succeededOrFailed()
+    inputs:
+      targetPath: $(Pipeline.Workspace)/containerscan-$(System.JobId)-$(System.JobAttempt)/artifact
+      artifact: containerscan-workbook-$(System.JobId)-$(System.JobAttempt)
+      publishLocation: pipeline
+

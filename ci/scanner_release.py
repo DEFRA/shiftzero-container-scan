@@ -71,6 +71,21 @@ def read_manifest(path: Path, scanner: str = 'trivy') -> Manifest:
     )
 
 
+# Keep a rate-limited run from hanging if GitHub asks for a long wait.
+MAX_RETRY_WAIT = 60
+
+
+def _retryable(error: HTTPError) -> bool:
+    if error.code == 429 or error.code >= 500:
+        return True
+    # GitHub reports rate limits as 403. Several workflows often start at once
+    # and share the limit, so wait and try again rather than failing the run.
+    headers = error.headers or {}
+    return error.code == 403 and (
+        headers.get('x-ratelimit-remaining') == '0' or 'retry-after' in headers
+    )
+
+
 def _fetch(url: str, path: Path, limit: int) -> None:
     request = Request(url, headers={'User-Agent': 'ShiftZero-ContainerScan'})
     if url in LATEST_RELEASES.values() and (token := os.environ.get('GH_TOKEN')):
@@ -90,10 +105,12 @@ def _fetch(url: str, path: Path, limit: int) -> None:
                     output.write(chunk)
             return
         except HTTPError as error:
-            if error.code != 429 and error.code < 500:
+            if not _retryable(error) or attempt == 2:
                 raise
-            if attempt == 2:
-                raise
+            retry_after = (error.headers or {}).get('retry-after', '')
+            if retry_after.isdigit():
+                time.sleep(min(int(retry_after), MAX_RETRY_WAIT))
+                continue
         except (URLError, TimeoutError):
             if attempt == 2:
                 raise

@@ -14,7 +14,8 @@ setup_args=(--venv-dir "$workspace/venv")
 if [[ "$mode" == unit ]]; then
     setup_args+=(--python-only)
 fi
-CONTAINERSCAN_PYTHON="${CONTAINERSCAN_PYTHON:-python3.11}" ./setup.sh "${setup_args[@]}"
+# Call through bash: browser uploads and some zip tools drop the executable bit.
+CONTAINERSCAN_PYTHON="${CONTAINERSCAN_PYTHON:-python3.11}" bash ./setup.sh "${setup_args[@]}"
 UV_PROJECT_ENVIRONMENT="$workspace/venv" uv sync --locked --project "$PWD"
 # shellcheck disable=SC1091
 source "$workspace/venv/bin/activate"

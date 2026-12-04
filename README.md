@@ -75,7 +75,7 @@ To run ContainerScan locally or work on the code, you need:
 From the repository root, run:
 
 ```bash
-./setup.sh
+bash setup.sh
 ```
 
 The script uses uv to create `.venv` and install the dependencies pinned in `uv.lock`. On Linux it installs Syft, Grype and Trivy after checking their SHA-256 checksums. On macOS it checks that the three scanners are on `PATH` and exactly match the repository manifests. CI and release decisions use the pinned Linux versions.

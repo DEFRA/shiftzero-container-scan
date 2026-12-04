@@ -17,12 +17,12 @@ This guide covers local setup, image input, common options and recovery. Run `py
 From the repository root, run:
 
 ```bash
-./setup.sh
+bash setup.sh
 ```
 
-The script uses uv to create `.venv`, installs the Python dependencies pinned in `uv.lock` and verifies the approved checksums for Syft, Grype and Trivy. Run `./setup.sh --help` to see setup options.
+The script uses uv to create `.venv`, installs the Python dependencies pinned in `uv.lock` and verifies the approved checksums for Syft, Grype and Trivy. Run `bash setup.sh --help` to see setup options.
 
-On macOS, `./setup.sh` installs the Python dependencies only. Install Syft, Grype and Trivy yourself, for example with Homebrew, and the script checks that they are on `PATH`. CI and release decisions use the pinned Linux versions.
+On macOS, `bash setup.sh` installs the Python dependencies only. Install Syft, Grype and Trivy yourself, for example with Homebrew, and the script checks that they are on `PATH`. CI and release decisions use the pinned Linux versions.
 
 ## Image list
 
@@ -85,7 +85,7 @@ Set `NVD_API_KEY` through the local environment or CI secret store to enable NVD
 
 ## Scanner versions
 
-The CLI reports newer stable scanner releases by default. Rerun `./setup.sh` after the repository updates its approved pins. Use `--skip-scanner-version-check` in pinned CI jobs.
+The CLI reports newer stable scanner releases by default. Rerun `bash setup.sh` after the repository updates its approved pins. Use `--skip-scanner-version-check` in pinned CI jobs.
 
 The explicit `--auto-update` option can update binaries managed by Homebrew during a local scan that does not enforce policy. It is not used by pinned CI jobs. Vulnerability database refresh is separate from scanner binary updates.
 

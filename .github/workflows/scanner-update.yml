@@ -58,6 +58,11 @@ jobs:
           current="$RUNNER_TEMP/current.json"
           candidate="$RUNNER_TEMP/candidate.json"
           mode=discover
+          # The first push to a new repository has no previous commit to compare
+          # with, so there is no pin change to verify.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$BASE_SHA" =~ ^0+$ ]]; then
+            exit 0
+          fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == push ]]; then
             if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
               printf '::error::Cannot resolve the base commit for the scanner update.\n'

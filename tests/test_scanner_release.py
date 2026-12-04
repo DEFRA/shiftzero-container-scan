@@ -5,6 +5,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,6 +37,14 @@ def _release(version: str, *, immutable: bool = True) -> dict:
             },
         ],
     }
+
+
+def _headers(**values: str) -> Message:
+    """Build response headers the way urllib does, matched without case."""
+    message = Message()
+    for name, value in values.items():
+        message[name.replace('_', '-')] = value
+    return message
 
 
 class TrivyReleaseTests(unittest.TestCase):
@@ -185,6 +194,46 @@ class TrivyReleaseTests(unittest.TestCase):
             self.assertRaises(HTTPError),
         ):
             scanner_release._fetch('https://github.com/example/archive', output, 10)
+        sleep.assert_not_called()
+
+    def test_download_waits_out_github_rate_limits(self) -> None:
+        output = self.root / 'rate-limited-download'
+        limited = HTTPError(
+            'https://api.github.com/x',
+            403,
+            'rate limited',
+            _headers(Retry_After='90'),
+            None,
+        )
+        exhausted = HTTPError(
+            'https://api.github.com/x',
+            403,
+            'rate limited',
+            _headers(X_RateLimit_Remaining='0'),
+            None,
+        )
+        with (
+            patch.object(
+                scanner_release,
+                'urlopen',
+                side_effect=[limited, exhausted, io.BytesIO(b'ok')],
+            ),
+            patch.object(scanner_release.time, 'sleep') as sleep,
+        ):
+            scanner_release._fetch('https://api.github.com/x', output, 10)
+        self.assertEqual(output.read_bytes(), b'ok')
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [60, 2])
+
+    def test_download_does_not_retry_a_403_that_is_not_a_rate_limit(self) -> None:
+        forbidden = HTTPError(
+            'https://api.github.com/x', 403, 'forbidden', _headers(), None
+        )
+        with (
+            patch.object(scanner_release, 'urlopen', side_effect=forbidden),
+            patch.object(scanner_release.time, 'sleep') as sleep,
+            self.assertRaises(HTTPError),
+        ):
+            scanner_release._fetch('https://api.github.com/x', self.root / 'x', 10)
         sleep.assert_not_called()
 
     def test_download_stops_after_three_transient_failures(self) -> None:

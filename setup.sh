@@ -8,7 +8,7 @@ install_scanners=true
 
 usage() {
     cat <<'HELP'
-Usage: ./setup.sh [--venv-dir DIRECTORY] [--python-only]
+Usage: bash setup.sh [--venv-dir DIRECTORY] [--python-only]
 
 Create a virtual environment and install pinned Python dependencies.
 On Linux, also install checksum-verified Syft, Grype and Trivy into it.

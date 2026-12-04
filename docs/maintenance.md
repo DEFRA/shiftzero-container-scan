@@ -22,7 +22,7 @@ Record the named maintainer, second reviewer, notification channel, response tar
 | New Trivy release | [Trivy update workflow](../.github/workflows/trivy-update.yml) | Daily at 06:17 UTC | Review the update pull request |
 | New Grype release | [Grype update workflow](../.github/workflows/grype-update.yml) | Daily at 06:47 UTC | Review the update pull request |
 | New Syft release | [Syft update workflow](../.github/workflows/syft-update.yml) | Daily at 06:32 UTC | Review the update pull request and its package inventory comparison |
-| Python dependencies and GitHub Actions | [Dependabot](../.github/dependabot.yml) | Weekly | Review the Dependabot pull request |
+| Python dependencies and GitHub Actions | [Dependabot](../.github/dependabot.yml) | Weekly | Review the Dependabot pull request. Dependabot only updates workflows, so after an action update, copy the new pins into `examples/containerscan.yml` and the YAML examples in `docs/` |
 | New uv release | Not detected automatically. Dependabot updates the `setup-uv` action but not the uv version it installs | Monthly, and before each ContainerScan release | Update the pinned version in every workflow and the Azure template, with its checksums, in one pull request. Run the unit and smoke tests. Never use `latest` |
 | Code weaknesses | [CodeQL](../.github/workflows/codeql.yml) | Every pull request and weekly | Fix or dismiss with a reason |
 | Vulnerability databases | Refreshed by each scan | Every scan | None. Enforcement rejects databases older than 48 hours |
@@ -132,7 +132,7 @@ Before approving a release, the reviewer confirms that:
 - tests cover the changed behaviour and the required checks pass
 - scanner update evidence used the same images and database for both versions
 - inputs, outputs and decisions remain compatible with the current major version
-- the documentation matches the code
+- the documentation matches the code, and action pins in `examples/` and `docs/` match the workflows
 - no credentials, private image details, generated reports or local paths are committed
 - a rollback release is identified
 - a second person approved the final commit

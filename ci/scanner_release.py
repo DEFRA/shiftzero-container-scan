@@ -86,6 +86,35 @@ def _retryable(error: HTTPError) -> bool:
     )
 
 
+def _reason(error: HTTPError) -> str:
+    try:
+        message = json.loads(error.read(4096)).get('message', '')
+    except (OSError, ValueError, AttributeError):
+        message = ''
+    return str(message)[:200] or 'no reason given'
+
+
+def _wait_after(error: HTTPError, request: Request, attempt: int) -> int:
+    """Return the seconds to wait before trying again, or raise the error."""
+    if (
+        error.code == 403
+        and not _retryable(error)
+        and request.has_header('Authorization')
+    ):
+        # Some organisations refuse tokens issued to another organisation's
+        # runners. Release details are public, so ask again without the token
+        # rather than failing the update.
+        request.remove_header('Authorization')
+        return 0
+    if not _retryable(error) or attempt == 2:
+        error.msg = f'{error.msg}. GitHub said: {_reason(error)}'
+        raise error
+    retry_after = (error.headers or {}).get('retry-after', '')
+    if retry_after.isdigit():
+        return min(int(retry_after), MAX_RETRY_WAIT)
+    return 2**attempt
+
+
 def _fetch(url: str, path: Path, limit: int) -> None:
     request = Request(url, headers={'User-Agent': 'ShiftZero-ContainerScan'})
     if url in LATEST_RELEASES.values() and (token := os.environ.get('GH_TOKEN')):
@@ -105,16 +134,13 @@ def _fetch(url: str, path: Path, limit: int) -> None:
                     output.write(chunk)
             return
         except HTTPError as error:
-            if not _retryable(error) or attempt == 2:
-                raise
-            retry_after = (error.headers or {}).get('retry-after', '')
-            if retry_after.isdigit():
-                time.sleep(min(int(retry_after), MAX_RETRY_WAIT))
-                continue
+            wait = _wait_after(error, request, attempt)
         except (URLError, TimeoutError):
             if attempt == 2:
                 raise
-        time.sleep(2**attempt)
+            wait = 2**attempt
+        if wait:
+            time.sleep(wait)
 
 
 def _release_manifest(release: dict[str, Any], scanner: str) -> Manifest:

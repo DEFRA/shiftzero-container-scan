@@ -224,6 +224,45 @@ class TrivyReleaseTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), b'ok')
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [60, 2])
 
+    def test_release_lookup_retries_without_a_refused_token(self) -> None:
+        refused = HTTPError(
+            scanner_release.LATEST_RELEASES['trivy'],
+            403,
+            'Forbidden',
+            _headers(),
+            io.BytesIO(b'{"message": "IP allow list enabled"}'),
+        )
+        with (
+            patch.dict('os.environ', {'GH_TOKEN': 'token'}),
+            patch.object(
+                scanner_release,
+                'urlopen',
+                side_effect=[refused, io.BytesIO(b'{}')],
+            ) as open_url,
+            patch.object(scanner_release.time, 'sleep') as sleep,
+        ):
+            scanner_release._fetch(
+                scanner_release.LATEST_RELEASES['trivy'], self.root / 'release', 10
+            )
+        first, second = (call.args[0] for call in open_url.call_args_list)
+        self.assertIs(first, second)
+        self.assertFalse(second.has_header('Authorization'))
+        sleep.assert_not_called()
+
+    def test_refused_release_lookup_reports_github_reason(self) -> None:
+        refused = HTTPError(
+            'https://api.github.com/x',
+            403,
+            'Forbidden',
+            _headers(),
+            io.BytesIO(b'{"message": "Resource not accessible"}'),
+        )
+        with (
+            patch.object(scanner_release, 'urlopen', side_effect=refused),
+            self.assertRaisesRegex(HTTPError, 'GitHub said: Resource not accessible'),
+        ):
+            scanner_release._fetch('https://api.github.com/x', self.root / 'x', 10)
+
     def test_download_does_not_retry_a_403_that_is_not_a_rate_limit(self) -> None:
         forbidden = HTTPError(
             'https://api.github.com/x', 403, 'forbidden', _headers(), None
